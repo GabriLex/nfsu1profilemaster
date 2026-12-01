@@ -60,6 +60,12 @@ public sealed class Nfsu1Save
 
     public static Nfsu1Save Load(string path) => FromBytes(File.ReadAllBytes(path));
 
+    public static bool TryLoad(string path, out Nfsu1Save? save)
+    {
+        try { save = Load(path); return true; }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException) { save = null; return false; }
+    }
+
     /// <summary>Adler-32 (modulo 65521, a=1, b=0) dei byte [0x2F, 0xF68F): e' la funzione nfs7hash dell'originale.</summary>
     public static uint ComputeHash(byte[] d)
     {
@@ -85,9 +91,31 @@ public sealed class Nfsu1Save
         return sb.ToString();
     }
 
-    /// <summary>Sola lettura: l'editor originale non scrive mai il nome.</summary>
     public string Name => ReadCString(NameOffset, DateOffset - NameOffset);
     public string Date => ReadCString(DateOffset, HashStart - DateOffset);
+
+    // ───── nome e data (l'editor originale li legge soltanto: la scrittura e' un'aggiunta) ─────
+    // Due salvataggi reali dello stesso profilo (autosave e slot) mostrano che sono buffer a lunghezza fissa:
+    // nome dello slot char[18] a 0x04, data char[25] a 0x16. Dopo lo 0 che chiude ogni stringa c'e' memoria non inizializzata
+    // (frammenti di altre stringhe come "PERT", "ronten", "026", e numeri che cambiano da un file all'altro): niente dati,
+    // quindi si puo' sovrascrivere. Il campo viene riscritto per intero: stringa + zeri.
+
+    private const int NameCap = 15, DateCap = 24;      // caratteri massimi (il buffer ne ammetterebbe 17 e 24)
+
+    public int NameMaxLength => NameCap;
+    public int DateMaxLength => DateCap;
+
+    public static bool IsPrintableAscii(string s) => s.All(c => c is >= ' ' and <= '~');
+
+    public void SetName(string value) => SetString(NameOffset, DateOffset, value, NameMaxLength);
+    public void SetDate(string value) => SetString(DateOffset, HashStart, value, DateMaxLength);
+
+    private void SetString(int start, int end, string value, int maxLength)
+    {
+        if (value.Length == 0 || !IsPrintableAscii(value)) throw new ArgumentException("Testo vuoto o con caratteri non ASCII.", nameof(value));
+        if (value.Length > maxLength) throw new ArgumentOutOfRangeException(nameof(value), $"Massimo {maxLength} caratteri.");
+        for (int i = start; i < end; i++) Data[i] = i - start < value.Length ? (byte)value[i - start] : (byte)0;
+    }
 
     public int Money
     {
@@ -211,6 +239,10 @@ public sealed class Nfsu1Save
     public void Apply(Nfsu1Changes c)
     {
         if (c.Money is < 0) throw new ArgumentOutOfRangeException(nameof(c), "Soldi: atteso 0..2147483647.");
+        if (c.Name != null && (c.Name.Length == 0 || c.Name.Length > NameMaxLength || !IsPrintableAscii(c.Name)))
+            throw new ArgumentException($"Nome profilo: da 1 a {NameMaxLength} caratteri ASCII.", nameof(c));
+        if (c.Date != null && (c.Date.Length == 0 || c.Date.Length > DateMaxLength || !IsPrintableAscii(c.Date)))
+            throw new ArgumentException($"Data: da 1 a {DateMaxLength} caratteri ASCII.", nameof(c));
         if (c.Stats != null)
         {
             if (c.Stats.Length != AllStats.Length) throw new ArgumentException("17 statistiche attese.", nameof(c));
@@ -224,6 +256,8 @@ public sealed class Nfsu1Save
         if (c.Events == Nfsu1EventMode.Manual && (c.ManualTable == null || c.ManualTable.Length != EventTableLength))
             throw new ArgumentException("Tabella eventi manuale mancante o di lunghezza errata.", nameof(c));
 
+        if (c.Name != null) SetName(c.Name);
+        if (c.Date != null) SetDate(c.Date);
         if (c.Money is { } m) Money = m;
         if (c.Stats != null) foreach (var st in AllStats) SetStat(st, c.Stats[(int)st]);
         if (c.UnlockUniqueCars) UnlockAllUniqueCars();
@@ -257,6 +291,10 @@ public enum Nfsu1EventMode { Keep, AdvanceTo, Manual, CompleteAll }
 public sealed class Nfsu1Changes
 {
     public int? Money { get; set; }
+    /// <summary>Nuovo nome profilo (null = invariato).</summary>
+    public string? Name { get; set; }
+    /// <summary>Nuova data come testo (null = invariata).</summary>
+    public string? Date { get; set; }
     /// <summary>17 valori, nell'ordine dell'enum Nfsu1Stat.</summary>
     public int[]? Stats { get; set; }
     public bool UnlockUniqueCars { get; set; }

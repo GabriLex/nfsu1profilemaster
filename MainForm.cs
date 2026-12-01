@@ -10,9 +10,9 @@ internal sealed class BufferedPanel : Panel
 
 public sealed class MainForm : Form
 {
-    private const int W = 540, HeaderH = 100, PanelW = 512, PanelH = 372, PanelTop = 188, TabCount = 5, TabW = 98;
+    private const int W = 540, HeaderH = 100, PanelW = 512, PanelH = 372, PanelTop = 188, TabCount = 6, TabW = 80;
     private static readonly Color White = Color.White;     // tutti i testi del menu
-    private static readonly string[] TabKeys = { "tab_save", "tab_unlock", "tab_car", "tab_custom", "tab_profiles" };
+    private static readonly string[] TabKeys = { "tab_save", "tab_unlock", "tab_car", "tab_custom", "tab_saves", "tab_profiles" };
 
     private static readonly (string Key, Nfsu1Upgrade Upgrade)[] CarRows =
     {
@@ -34,6 +34,9 @@ public sealed class MainForm : Form
     private List<ProfileInfo> _profiles = new();
     private TextBox _prFolder = null!;
     private ListBox _prList = null!;
+    private TextBox _svFolder = null!;
+    private ListBox _svList = null!;
+    private List<SaveEntry> _saveEntries = new();
     private string? _path;
     private string _origExt = ".ugd";
     private byte[] _manualTable = new byte[Nfsu1Save.EventTableLength];
@@ -119,7 +122,7 @@ public sealed class MainForm : Form
         for (int i = 0; i < TabCount; i++)
         {
             int idx = i;
-            var b = Theme.MakeButton("", White, Theme.BtnNorm, Theme.Border, Theme.BtnHov, Theme.BorderLt, 10);
+            var b = Theme.MakeButton("", White, Theme.BtnNorm, Theme.Border, Theme.BtnHov, Theme.BorderLt, 9);
             b.SetBounds(14 + i * (TabW + 5), 148, TabW, 34);
             b.Click += (_, _) => SelectTab(idx);
             _i18n.Add((b, TabKeys[i], true));
@@ -135,7 +138,8 @@ public sealed class MainForm : Form
         BuildUnlock(_tabs[1]);
         BuildCar(_tabs[2]);
         BuildCustom(_tabs[3]);
-        BuildProfiles(_tabs[4]);
+        BuildSaves(_tabs[4]);
+        BuildProfiles(_tabs[5]);
 
         // pulsanti in basso
         int y = PanelTop + PanelH + 12;
@@ -194,7 +198,7 @@ public sealed class MainForm : Form
         _date.TextChanged += (_, _) => Mark(_date, false);
         var now = Theme.MakeButton("", White, Theme.BtnNorm, Theme.Border, Theme.BtnHov, Theme.BorderLt, 10);
         now.SetBounds(428, 111, 72, 30);
-        now.Click += (_, _) => { if (_save != null) _date.Text = DateTime.Now.ToString("h:mm tt M/d/yyyy", CultureInfo.InvariantCulture); };
+        now.Click += (_, _) => { if (_save != null) _date.Text = NowLike(_save.Date); };
         _i18n.Add((now, "btn_now", true));
         p.Controls.Add(now);
         Hint(p, "hint_date", 170, 142, 330);
@@ -424,11 +428,12 @@ public sealed class MainForm : Form
         }
         if (_path == null) _file.Text = Strings.Get("file_none");
         FillProfileList();
+        FillSaveList();
     }
 
     private void SelectTab(int index)
     {
-        if (index == 4 && _store != null) RefreshProfiles();
+        if (index >= 4 && _store != null) RefreshProfiles();
         for (int i = 0; i < TabCount; i++)
         {
             bool active = i == index;
@@ -582,6 +587,234 @@ public sealed class MainForm : Form
         ApplyLanguage();      // aggiorna il limite del nome nel suggerimento
     }
 
+    // ───────────────────────── salvataggi (.ugd) nella cartella del gioco ─────────────────────────
+
+    private void BuildSaves(Panel p)
+    {
+        _svFolder = new TextBox { ReadOnly = true };
+        StyleBox(_svFolder, 12, 12, 374, White);
+        p.Controls.Add(_svFolder);
+        var folderBtn = Theme.MakeButton("", White, Theme.BtnNorm, Theme.Border, Theme.BtnHov, Theme.BorderLt, 10);
+        folderBtn.SetBounds(394, 10, 106, 32);
+        folderBtn.Click += (_, _) => ChooseProfileFolder();
+        _i18n.Add((folderBtn, "pr_folder_btn", true));
+        p.Controls.Add(folderBtn);
+
+        _svList = new ListBox
+        {
+            Left = 12, Top = 50, Width = 488, Height = 166, BackColor = Theme.PanelBg, ForeColor = White, Font = Theme.Impact(10),
+            BorderStyle = BorderStyle.FixedSingle, DrawMode = DrawMode.OwnerDrawFixed, ItemHeight = 22,
+        };
+        _svList.DrawItem += (_, e) =>
+        {
+            if (e.Index < 0) return;
+            bool sel = (e.State & DrawItemState.Selected) != 0;
+            using (var b = new SolidBrush(sel ? Theme.SelDark : Theme.PanelBg)) e.Graphics.FillRectangle(b, e.Bounds);
+            TextRenderer.DrawText(e.Graphics, _svList.Items[e.Index]?.ToString() ?? "", e.Font, Rectangle.Inflate(e.Bounds, -6, 0), White,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+        };
+        _svList.DoubleClick += (_, _) => LoadSelectedSave();
+        p.Controls.Add(_svList);
+
+        SaveButton(p, "sv_load", 12, 224, LoadSelectedSave);   SaveButton(p, "sv_import", 260, 224, ImportSaveFile);
+        SaveButton(p, "sv_clone", 12, 262, CloneSave);          SaveButton(p, "sv_export", 260, 262, ExportSave);
+        SaveButton(p, "sv_delete", 12, 300, DeleteSave);        SaveButton(p, "sv_new", 260, 300, SaveAsNew);
+        Hint(p, "sv_hint", 12, 342, 488, 24);
+    }
+
+    private void SaveButton(Control parent, string key, int x, int y, Action onClick)
+    {
+        var b = Theme.MakeButton("", White, Theme.BtnNorm, Theme.Border, Theme.BtnHov, Theme.BorderLt, 10);
+        b.SetBounds(x, y, 240, 32);
+        b.Click += (_, _) => onClick();
+        _i18n.Add((b, key, true));
+        parent.Controls.Add(b);
+    }
+
+    private void RefreshSaveList()
+    {
+        try
+        {
+            var names = _profiles.Where(pi => pi.HasOpt).Select(pi => pi.Name).ToList();
+            _saveEntries = _store == null ? new List<SaveEntry>() : SaveLibrary.List(_store.Folder, names);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { _saveEntries = new List<SaveEntry>(); }
+        FillSaveList();
+    }
+
+    private string SaveLine(SaveEntry e) => e.Valid
+        ? $"{e.FileName}  ·  {(e.Profile ?? "?")}  ·  {e.SlotName}  ·  {e.Date}"
+        : $"{e.FileName}  ·  {Strings.Get("sv_invalid")}";
+
+    private SaveEntry? SelectedSave() =>
+        _svList.SelectedIndex >= 0 && _svList.SelectedIndex < _saveEntries.Count ? _saveEntries[_svList.SelectedIndex] : null;
+
+    private void FillSaveList(string? selectPath = null)
+    {
+        string? keep = selectPath ?? SelectedSave()?.Path;
+        _svList.Items.Clear();
+        if (_saveEntries.Count == 0) { _svList.Items.Add(Strings.Get("sv_none")); return; }
+        foreach (var e in _saveEntries) _svList.Items.Add(SaveLine(e));
+        int idx = keep == null ? 0 : _saveEntries.FindIndex(x => string.Equals(x.Path, keep, StringComparison.OrdinalIgnoreCase));
+        _svList.SelectedIndex = Math.Max(0, idx);
+    }
+
+    private SaveEntry? NeedSave(bool mustBeValid = true)
+    {
+        var e = SelectedSave();
+        if (_store == null || e == null)
+        {
+            ThemedDialog.Show(this, Strings.Get("t_warn"), Strings.Get(_store == null ? "pr_none" : "sv_select"), DialogKind.Warn);
+            return null;
+        }
+        if (mustBeValid && !e.Valid) { ShowError("sv_err_invalid"); return null; }
+        return e;
+    }
+
+    /// <summary>Il profilo in cui mettere un salvataggio: quello indicato, altrimenti si sceglie da una lista.</summary>
+    private string? ChooseProfileForSave(string? preferred)
+    {
+        var names = _profiles.Where(pi => pi.HasOpt && pi.Problem == null).Select(pi => pi.Name)
+            .Concat(_saveEntries.Where(e => e.Profile != null).Select(e => e.Profile!))
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (preferred != null)
+        {
+            names.RemoveAll(n => n.Equals(preferred, StringComparison.OrdinalIgnoreCase));
+            names.Insert(0, preferred);
+        }
+        if (names.Count == 0) { ShowError("sv_err_noprofile"); return null; }
+        if (names.Count == 1) return names[0];
+        int pick = PickDialog.Choose(this, Strings.Get("sv_pick_title"), Strings.Get("sv_pick_msg"), names);
+        return pick < 0 ? null : names[pick];
+    }
+
+    private string? AskSlot(string initial)
+    {
+        string? typed = ThemedDialog.Prompt(this, Strings.Get("sv_slot_title"),
+            string.Format(Strings.Get("sv_slot_prompt"), SaveLibrary.MaxSlotLength), initial);
+        return string.IsNullOrWhiteSpace(typed) ? null : typed.Trim();
+    }
+
+    private void ShowSaveError(Exception ex)
+    {
+        string key = ex switch
+        {
+            InvalidDataException => "sv_err_invalid",
+            ArgumentException => "sv_err_slot",
+            IOException { Message: "exists" } => "sv_err_exists",
+            _ => "msg_io",
+        };
+        ShowError(key);
+    }
+
+    private void LoadSelectedSave()
+    {
+        var e = NeedSave();
+        if (e == null) return;
+        LoadFile(e.Path);
+        SelectTab(0);
+    }
+
+    private void ImportSaveFile()
+    {
+        if (_store == null) { ThemedDialog.Show(this, Strings.Get("t_warn"), Strings.Get("pr_none"), DialogKind.Warn); return; }
+        using var dlg = new OpenFileDialog { Title = Strings.Get("sv_dlg_import"), Filter = "NFS7 savegame (*.ugd)|*.ugd|*.*|*.*", CheckFileExists = true };
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+        byte[] data;
+        Nfsu1Save probe;
+        try { data = File.ReadAllBytes(dlg.FileName); probe = Nfsu1Save.FromBytes(data); }
+        catch (InvalidDataException) { ShowError("sv_err_invalid"); return; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { ShowError("msg_io"); return; }
+
+        string? profile = ChooseProfileForSave(SelectedSave()?.Profile);
+        if (profile == null) return;
+        string? slot = AskSlot(SaveLibrary.SuggestSlot(probe.Name, dlg.FileName));
+        if (slot == null) return;
+        try
+        {
+            string path = SaveLibrary.Import(data, _store.Folder, profile, slot);
+            RefreshSaveList(); FillSaveList(path);
+            ThemedDialog.Show(this, Strings.Get("t_done"), string.Format(Strings.Get("sv_imported"), path, profile), DialogKind.Info);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { ShowSaveError(ex); }
+    }
+
+    private void CloneSave()
+    {
+        var e = NeedSave();
+        if (e == null || _store == null) return;
+        string? profile = e.Profile ?? ChooseProfileForSave(null);
+        if (profile == null) return;
+        string? slot = AskSlot("");
+        if (slot == null) return;
+        try
+        {
+            string path = SaveLibrary.Clone(e.Path, _store.Folder, profile, slot);
+            RefreshSaveList(); FillSaveList(path);
+            ThemedDialog.Show(this, Strings.Get("t_done"), string.Format(Strings.Get("sv_cloned"), path), DialogKind.Info);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { ShowSaveError(ex); }
+    }
+
+    private void ExportSave()
+    {
+        var e = NeedSave(mustBeValid: false);
+        if (e == null) return;
+        using var dlg = new SaveFileDialog { Title = Strings.Get("sv_dlg_export"), Filter = "NFS7 savegame (*.ugd)|*.ugd|*.*|*.*", DefaultExt = "ugd", FileName = e.FileName };
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+        try
+        {
+            SaveLibrary.Export(e.Path, dlg.FileName);
+            ThemedDialog.Show(this, Strings.Get("t_done"), Strings.Get("sv_exported"), DialogKind.Info);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { ShowError("msg_io"); }
+    }
+
+    private void DeleteSave()
+    {
+        var e = NeedSave(mustBeValid: false);
+        if (e == null) return;
+        if (!ThemedDialog.Confirm(this, Strings.Get("t_confirm"), string.Format(Strings.Get("sv_confirm_delete"), e.FileName))) return;
+        try
+        {
+            string backup = SaveLibrary.Delete(e.Path);
+            if (_path != null && string.Equals(_path, e.Path, StringComparison.OrdinalIgnoreCase)) Reset();
+            RefreshSaveList();
+            ThemedDialog.Show(this, Strings.Get("t_done"), string.Format(Strings.Get("sv_deleted"), backup), DialogKind.Info);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { ShowError("msg_io"); }
+    }
+
+    /// <summary>Scrive i valori dell'editor in un NUOVO salvataggio (slot) del profilo, senza toccare quello aperto.</summary>
+    private void SaveAsNew()
+    {
+        if (_path == null)
+        {
+            ThemedDialog.Show(this, Strings.Get("t_warn"), Strings.Get("msg_select"), DialogKind.Warn);
+            return;
+        }
+        if (_store == null) { ThemedDialog.Show(this, Strings.Get("t_warn"), Strings.Get("pr_none"), DialogKind.Warn); return; }
+        Nfsu1Save s;
+        try { s = Nfsu1Save.Load(_path); }
+        catch (InvalidDataException) { ShowError("msg_invalid"); return; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { ShowError("msg_io"); return; }
+        if (!TryBuildChanges(s, includeName: false, out var changes)) return;
+
+        string? owner = ProfileStore.SaveOwner(Path.GetFileName(_path), _profiles.Where(pi => pi.HasOpt).Select(pi => pi.Name));
+        string? profile = ChooseProfileForSave(owner);
+        if (profile == null) return;
+        string? slot = AskSlot("");
+        if (slot == null) return;
+        try
+        {
+            s.Apply(changes);
+            string path = SaveLibrary.SaveAs(s, _store.Folder, profile, slot);
+            RefreshSaveList(); FillSaveList(path);
+            ThemedDialog.Show(this, Strings.Get("t_done"), string.Format(Strings.Get("sv_created"), path, profile), DialogKind.Info);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { ShowSaveError(ex); }
+    }
+
     // ───────────────────────── profili (Profiles.usr) ─────────────────────────
 
     private void BuildProfiles(Panel p)
@@ -646,6 +879,7 @@ public sealed class MainForm : Form
     {
         _store = string.IsNullOrEmpty(folder) ? null : new ProfileStore(folder);
         _prFolder.Text = folder ?? "";
+        _svFolder.Text = folder ?? "";
         RefreshProfiles();
     }
 
@@ -665,6 +899,7 @@ public sealed class MainForm : Form
             ShowError("msg_io");
         }
         FillProfileList();
+        RefreshSaveList();
     }
 
     private string ProfileLine(ProfileInfo pi)
@@ -771,6 +1006,13 @@ public sealed class MainForm : Form
 
     // ───────────────────────── scrittura ─────────────────────────
 
+    /// <summary>L'ora attuale nello stile della data gia' presente: il gioco usa il formato del PC ("19:58 21/11/2026" oppure "9:29 PM 10/28/2024").</summary>
+    private static string NowLike(string sample)
+    {
+        bool us = sample.IndexOf("AM", StringComparison.OrdinalIgnoreCase) >= 0 || sample.IndexOf("PM", StringComparison.OrdinalIgnoreCase) >= 0;
+        return DateTime.Now.ToString(us ? "h:mm tt M/d/yyyy" : "HH:mm dd/MM/yyyy", CultureInfo.InvariantCulture);
+    }
+
     private static bool TryValue(string text, out int value) =>
         int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out value);     // solo cifre, 0..2147483647
 
@@ -787,20 +1029,10 @@ public sealed class MainForm : Form
     private void ShowError(string key, params object[] args) =>
         ThemedDialog.Show(this, Strings.Get("t_error"), args.Length == 0 ? Strings.Get(key) : string.Format(Strings.Get(key), args), DialogKind.Error);
 
-    private void Patch()
+    /// <summary>Legge i campi dell'editor e li valida. Se qualcosa non va mostra l'errore e ritorna false.</summary>
+    private bool TryBuildChanges(Nfsu1Save s, bool includeName, out Nfsu1Changes changes)
     {
-        if (_path == null)
-        {
-            ThemedDialog.Show(this, Strings.Get("t_warn"), Strings.Get("msg_select"), DialogKind.Warn);
-            return;
-        }
-
-        Nfsu1Save s;
-        try { s = Nfsu1Save.Load(_path); }      // si rilegge dal disco, come l'originale: il gioco potrebbe averlo cambiato
-        catch (InvalidDataException) { ShowError("msg_invalid"); return; }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { ShowError("msg_io"); return; }
-
-        // ── valida tutto prima di toccare qualcosa ──
+        changes = new Nfsu1Changes();
         bool bad = false;
 
         string moneyText = _change.Text.Trim();
@@ -817,38 +1049,27 @@ public sealed class MainForm : Form
             Mark(_stats[(int)st], !ok);
             bad |= !ok;
         }
-        if (bad) { ShowError("msg_wrong_value"); return; }
+        if (bad) { ShowError("msg_wrong_value"); return false; }
 
         string? newName = null, newDate = null;
-        string nameText = _name.Text.Trim();
-        if (nameText != s.Name)
+        if (includeName)
         {
-            bool ok = nameText.Length >= 1 && nameText.Length <= s.NameMaxLength && Nfsu1Save.IsPrintableAscii(nameText);
-            Mark(_name, !ok);
-            if (!ok) { ShowError("msg_bad_name", s.NameMaxLength); return; }
-            newName = nameText;
+            string nameText = _name.Text.Trim();
+            if (nameText != s.Name)
+            {
+                bool ok = nameText.Length >= 1 && nameText.Length <= s.NameMaxLength && Nfsu1Save.IsPrintableAscii(nameText);
+                Mark(_name, !ok);
+                if (!ok) { ShowError("msg_bad_name", s.NameMaxLength); return false; }
+                newName = nameText;
+            }
         }
         string dateText = _date.Text.Trim();
         if (dateText != s.Date)
         {
             bool ok = dateText.Length >= 1 && dateText.Length <= s.DateMaxLength && Nfsu1Save.IsPrintableAscii(dateText);
             Mark(_date, !ok);
-            if (!ok) { ShowError("msg_bad_date", s.DateMaxLength); return; }
+            if (!ok) { ShowError("msg_bad_date", s.DateMaxLength); return false; }
             newDate = dateText;
-        }
-
-        string? newPath = null;
-        string baseName = _fileName.Text.Trim();
-        if (baseName != (Path.GetFileNameWithoutExtension(_path) ?? ""))
-        {
-            if (!IsValidFileBaseName(baseName)) { Mark(_fileName, true); ShowError("msg_bad_file"); return; }
-            newPath = Path.Combine(Path.GetDirectoryName(_path) ?? "", baseName + _origExt);
-            if (!string.Equals(newPath, _path, StringComparison.OrdinalIgnoreCase) && File.Exists(newPath))
-            {
-                Mark(_fileName, true);
-                ShowError("msg_file_exists");
-                return;
-            }
         }
 
         var levels = new int[CarRows.Length];
@@ -862,7 +1083,7 @@ public sealed class MainForm : Form
             uniques[idx] = _uniques[i].Checked;
         }
 
-        var changes = new Nfsu1Changes
+        changes = new Nfsu1Changes
         {
             Money = moneyText.Length > 0 ? money : null,
             Name = newName,
@@ -878,6 +1099,37 @@ public sealed class MainForm : Form
             UpgradeLevels = levels,
             UpgradeUnique = uniques,
         };
+        return true;
+    }
+
+    private void Patch()
+    {
+        if (_path == null)
+        {
+            ThemedDialog.Show(this, Strings.Get("t_warn"), Strings.Get("msg_select"), DialogKind.Warn);
+            return;
+        }
+
+        Nfsu1Save s;
+        try { s = Nfsu1Save.Load(_path); }      // si rilegge dal disco, come l'originale: il gioco potrebbe averlo cambiato
+        catch (InvalidDataException) { ShowError("msg_invalid"); return; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { ShowError("msg_io"); return; }
+
+        if (!TryBuildChanges(s, includeName: true, out var changes)) return;     // valida tutto prima di toccare qualcosa
+
+        string? newPath = null;
+        string baseName = _fileName.Text.Trim();
+        if (baseName != (Path.GetFileNameWithoutExtension(_path) ?? ""))
+        {
+            if (!IsValidFileBaseName(baseName)) { Mark(_fileName, true); ShowError("msg_bad_file"); return; }
+            newPath = Path.Combine(Path.GetDirectoryName(_path) ?? "", baseName + _origExt);
+            if (!string.Equals(newPath, _path, StringComparison.OrdinalIgnoreCase) && File.Exists(newPath))
+            {
+                Mark(_fileName, true);
+                ShowError("msg_file_exists");
+                return;
+            }
+        }
 
         try
         {

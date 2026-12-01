@@ -2,7 +2,7 @@ namespace NFSU1ProfileMaster;
 
 public enum DialogKind { Info, Warn, Error, YesNo }
 
-/// <summary>Popup a tema NFSU1 (sostituisce MessageBox / InputBox).</summary>
+/// <summary>Popup a tema NFSU2 (sostituisce MessageBox / InputBox).</summary>
 public sealed class ThemedDialog : Form
 {
     private const int W = 400;
