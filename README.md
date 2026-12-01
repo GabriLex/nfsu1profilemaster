@@ -20,6 +20,7 @@ A lightweight, user-friendly C sharp utility designed to edit savegames in **Nee
 * **MANUAL SAVEGAMES LOAD**
 * **Player name and money reading**
 * **Savegame name editing and profile name editing**
+* **Delete,clone,load in savegame directory**
 
 Thanks MIFT0 for the patches
 
