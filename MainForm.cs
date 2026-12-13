@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using Nfsu1;
 
@@ -37,6 +38,11 @@ public sealed class MainForm : Form
     private TextBox _svFolder = null!;
     private ListBox _svList = null!;
     private List<SaveEntry> _saveEntries = new();
+    private Label _carNow = null!;
+    private ComboBox _carCombo = null!;
+    private List<PatchBlock>? _filePatch;
+    private string _filePatchName = "";
+    private string? _bkSeen;
     private string? _path;
     private string _origExt = ".ugd";
     private byte[] _manualTable = new byte[Nfsu1Save.EventTableLength];
@@ -264,30 +270,169 @@ public sealed class MainForm : Form
 
     private void BuildCar(Panel p)
     {
+        _carNow = new Label
+        {
+            Left = 12, Top = 4, Width = 488, Height = 22, AutoSize = false, ForeColor = White, Font = Theme.Impact(11),
+            TextAlign = ContentAlignment.MiddleLeft, BackColor = Theme.PanelBg,
+        };
+        p.Controls.Add(_carNow);
+        Lbl(p, "car_model", 12, 32, 84);
+        _carCombo = new ComboBox
+        {
+            Left = 98, Top = 30, Width = 402, DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat,
+            BackColor = Theme.PanelBg, ForeColor = White, Font = Theme.Impact(10.5f), DrawMode = DrawMode.OwnerDrawFixed,
+            ItemHeight = 22, MaxDropDownItems = 12,
+        };
+        _carCombo.DrawItem += (_, e) =>
+        {
+            if (e.Index < 0) return;
+            bool sel = (e.State & DrawItemState.Selected) != 0;
+            using (var b = new SolidBrush(sel ? Theme.SelDark : Theme.PanelBg)) e.Graphics.FillRectangle(b, e.Bounds);
+            TextRenderer.DrawText(e.Graphics, _carCombo.Items[e.Index]?.ToString() ?? "", e.Font, Rectangle.Inflate(e.Bounds, -6, 0), White,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+        };
+        p.Controls.Add(_carCombo);
+        var apply = Theme.MakeButton("", White, Theme.BtnNorm, Theme.Border, Theme.BtnHov, Theme.BorderLt, 9);
+        apply.SetBounds(12, 62, 244, 28);
+        apply.Click += (_, _) => LoadCarPatchFile();
+        _i18n.Add((apply, "cp_apply_file", true));
+        p.Controls.Add(apply);
+        var extract = Theme.MakeButton("", White, Theme.BtnNorm, Theme.Border, Theme.BtnHov, Theme.BorderLt, 9);
+        extract.SetBounds(260, 62, 240, 28);
+        extract.Click += (_, _) => ExtractCarPatchFile();
+        _i18n.Add((extract, "cp_extract", true));
+        p.Controls.Add(extract);
+
         for (int k = 0; k < 4; k++)
             p.Controls.Add(new Label
             {
-                Text = k == 0 ? "S" : k.ToString(), Left = 172 + k * 56, Top = 8, Width = 52, Height = 20, AutoSize = false,
+                Text = k == 0 ? "S" : k.ToString(), Left = 172 + k * 56, Top = 94, Width = 52, Height = 18, AutoSize = false,
                 ForeColor = White, Font = Theme.Mono(9), TextAlign = ContentAlignment.MiddleLeft, BackColor = Theme.PanelBg,
             });
         for (int i = 0; i < CarRows.Length; i++)
         {
-            int y = 34 + i * 34;
-            Lbl(p, CarRows[i].Key, 12, y + 3, 150);
-            var row = new Panel { Left = 172, Top = y, Width = 224, Height = 28, BackColor = Theme.PanelBg };
+            int y = 114 + i * 27;
+            Lbl(p, CarRows[i].Key, 12, y + 2, 150);
+            var row = new Panel { Left = 172, Top = y, Width = 224, Height = 26, BackColor = Theme.PanelBg };
             _levels[i] = new RadioButton[4];
             for (int k = 0; k < 4; k++)
             {
                 var r = new WhiteRadioButton
                 {
-                    Text = k == 0 ? "S" : k.ToString(), Left = k * 56, Top = 2, Width = 52, Height = 24, AutoSize = false,
+                    Text = k == 0 ? "S" : k.ToString(), Left = k * 56, Top = 1, Width = 52, Height = 24, AutoSize = false,
                     ForeColor = White, BackColor = Theme.PanelBg, Font = Theme.Impact(10.5f), FlatStyle = FlatStyle.Flat, Cursor = Cursors.Hand,
                 };
                 _levels[i][k] = r;
                 row.Controls.Add(r);
             }
             p.Controls.Add(row);
-            _uniques[i] = Check(p, "car_unique", 404, y + 2, 100);
+            _uniques[i] = Check(p, "car_unique", 404, y + 1, 100);
+        }
+    }
+
+    // ───────────────────────── patch auto ─────────────────────────
+
+    private IReadOnlyList<PatchBlock>? CurrentCarPatch()
+    {
+        int i = _carCombo.SelectedIndex;
+        if (i <= 0) return null;
+        if (i <= CarPatches.Library.Count) return CarPatches.Library[i - 1].Blocks;
+        return _filePatch;
+    }
+
+    private void FillCarCombo()
+    {
+        int keep = Math.Max(0, _carCombo.SelectedIndex);
+        _carCombo.Items.Clear();
+        _carCombo.Items.Add(Strings.Get("car_keep"));
+        foreach (var c in CarPatches.Library) _carCombo.Items.Add(c.Name);
+        if (_filePatch != null) _carCombo.Items.Add(string.Format(Strings.Get("car_from_file"), _filePatchName));
+        _carCombo.SelectedIndex = Math.Min(keep, _carCombo.Items.Count - 1);
+    }
+
+    private void RefreshCarNowText()
+    {
+        string car = _save == null ? "-" : CarPatches.ByIndex(_save.CarIndex)?.Name ?? string.Format(Strings.Get("car_unknown"), _save.CarIndex);
+        _carNow.Text = string.Format(Strings.Get("car_now"), car);
+    }
+
+    private void LoadCarPatchFile()
+    {
+        using var dlg = new OpenFileDialog
+        {
+            Title = Strings.Get("cp_dlg_open"), Filter = "Patch (*.json;*.txt;*.py)|*.json;*.txt;*.py|*.*|*.*", CheckFileExists = true,
+        };
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+        try
+        {
+            var blocks = CarPatches.ParseFile(dlg.FileName);
+            CarPatches.Validate(blocks);
+            _filePatch = blocks;
+            _filePatchName = Path.GetFileName(dlg.FileName);
+            FillCarCombo();
+            _carCombo.SelectedIndex = _carCombo.Items.Count - 1;
+            _status.Text = Strings.Get("cp_loaded");
+        }
+        catch (InvalidDataException ex) { ShowError(ex.Message is "format" or "empty" ? "cp_err_format" : "cp_err_patch"); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { ShowError("msg_io"); }
+    }
+
+    /// <summary>Salva i 10 blocchi dell'auto del salvataggio aperto in un file di patch (JSON, oppure testo Python se scegli .txt/.py).</summary>
+    private void ExtractCarPatchFile()
+    {
+        if (_path == null)
+        {
+            ThemedDialog.Show(this, Strings.Get("t_warn"), Strings.Get("msg_select"), DialogKind.Warn);
+            return;
+        }
+        Nfsu1Save s;
+        try { s = Nfsu1Save.Load(_path); }
+        catch (InvalidDataException) { ShowError("msg_invalid"); return; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { ShowError("msg_io"); return; }
+
+        string car = (CarPatches.ByIndex(s.CarIndex)?.Id ?? "auto" + s.CarIndex).Replace(' ', '_');
+        using var dlg = new SaveFileDialog
+        {
+            Title = Strings.Get("cp_dlg_save"), Filter = "JSON (*.json)|*.json|Python (*.txt;*.py)|*.txt;*.py",
+            DefaultExt = "json", FileName = car + "_patch.json",
+        };
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+        try
+        {
+            var blocks = CarPatches.Extract(s);
+            string ext = Path.GetExtension(dlg.FileName).ToLowerInvariant();
+            string text = ext is ".txt" or ".py" ? CarPatches.ToPythonText(blocks) : CarPatches.ToJson(blocks);
+            File.WriteAllText(dlg.FileName, text, new System.Text.UTF8Encoding(false));
+            Done(string.Format(Strings.Get("cp_extracted"), dlg.FileName));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { ShowError("msg_io"); }
+    }
+
+    /// <summary>Messaggio di successo; se nel frattempo e' stata fatta una copia di sicurezza ne mostra la cartella.</summary>
+    private void Done(string msg)
+    {
+        string note = BackupService.LastFolder is { } f && f != _bkSeen ? "\n\n" + string.Format(Strings.Get("bk_note"), f) : "";
+        _bkSeen = BackupService.LastFolder;
+        ThemedDialog.Show(this, Strings.Get("t_done"), msg + note, DialogKind.Info);
+    }
+
+    /// <summary>Copia di sicurezza di tutti i file del profilo (.ugd, .cfg, .opt) del salvataggio che sta per essere scritto. Falso = annulla.</summary>
+    private bool BackupBeforeWrite(string path, string reason)
+    {
+        try
+        {
+            string? owner = null;
+            string dir = Path.GetFullPath(Path.GetDirectoryName(path) ?? ".").TrimEnd('\\', '/');
+            if (_store != null && string.Equals(dir, Path.GetFullPath(_store.Folder).TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase))
+                owner = ProfileStore.SaveOwner(Path.GetFileName(path), _profiles.Where(pi => pi.HasOpt).Select(pi => pi.Name));
+            if (owner != null && _store != null) BackupService.Make(reason, owner, _store.FilesOf(owner).Append(path));
+            else BackupService.Make(reason, Path.GetFileNameWithoutExtension(path), new[] { path });
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            ShowError("bk_fail");
+            return false;
         }
     }
 
@@ -429,6 +574,8 @@ public sealed class MainForm : Form
         if (_path == null) _file.Text = Strings.Get("file_none");
         FillProfileList();
         FillSaveList();
+        FillCarCombo();
+        RefreshCarNowText();
     }
 
     private void SelectTab(int index)
@@ -583,6 +730,10 @@ public sealed class MainForm : Form
             }
         }
         finally { _loading = false; }
+        _filePatch = null;
+        FillCarCombo();
+        _carCombo.SelectedIndex = 0;
+        RefreshCarNowText();
         UpdateEnabled();
         ApplyLanguage();      // aggiorna il limite del nome nel suggerimento
     }
@@ -592,10 +743,15 @@ public sealed class MainForm : Form
     private void BuildSaves(Panel p)
     {
         _svFolder = new TextBox { ReadOnly = true };
-        StyleBox(_svFolder, 12, 12, 374, White);
+        StyleBox(_svFolder, 12, 12, 272, White);
         p.Controls.Add(_svFolder);
-        var folderBtn = Theme.MakeButton("", White, Theme.BtnNorm, Theme.Border, Theme.BtnHov, Theme.BorderLt, 10);
-        folderBtn.SetBounds(394, 10, 106, 32);
+        var openBtn = Theme.MakeButton("", White, Theme.BtnNorm, Theme.Border, Theme.BtnHov, Theme.BorderLt, 9);
+        openBtn.SetBounds(290, 10, 104, 32);
+        openBtn.Click += (_, _) => OpenFolder();
+        _i18n.Add((openBtn, "pr_open", true));
+        p.Controls.Add(openBtn);
+        var folderBtn = Theme.MakeButton("", White, Theme.BtnNorm, Theme.Border, Theme.BtnHov, Theme.BorderLt, 9);
+        folderBtn.SetBounds(400, 10, 100, 32);
         folderBtn.Click += (_, _) => ChooseProfileFolder();
         _i18n.Add((folderBtn, "pr_folder_btn", true));
         p.Controls.Add(folderBtn);
@@ -699,6 +855,7 @@ public sealed class MainForm : Form
     {
         string key = ex switch
         {
+            BackupFailedException => "bk_fail",
             InvalidDataException => "sv_err_invalid",
             ArgumentException => "sv_err_slot",
             IOException { Message: "exists" } => "sv_err_exists",
@@ -734,7 +891,7 @@ public sealed class MainForm : Form
         {
             string path = SaveLibrary.Import(data, _store.Folder, profile, slot);
             RefreshSaveList(); FillSaveList(path);
-            ThemedDialog.Show(this, Strings.Get("t_done"), string.Format(Strings.Get("sv_imported"), path, profile), DialogKind.Info);
+            Done(string.Format(Strings.Get("sv_imported"), path, profile));
         }
         catch (Exception ex) when (ex is not OutOfMemoryException) { ShowSaveError(ex); }
     }
@@ -751,7 +908,7 @@ public sealed class MainForm : Form
         {
             string path = SaveLibrary.Clone(e.Path, _store.Folder, profile, slot);
             RefreshSaveList(); FillSaveList(path);
-            ThemedDialog.Show(this, Strings.Get("t_done"), string.Format(Strings.Get("sv_cloned"), path), DialogKind.Info);
+            Done(string.Format(Strings.Get("sv_cloned"), path));
         }
         catch (Exception ex) when (ex is not OutOfMemoryException) { ShowSaveError(ex); }
     }
@@ -765,7 +922,7 @@ public sealed class MainForm : Form
         try
         {
             SaveLibrary.Export(e.Path, dlg.FileName);
-            ThemedDialog.Show(this, Strings.Get("t_done"), Strings.Get("sv_exported"), DialogKind.Info);
+            Done(Strings.Get("sv_exported"));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { ShowError("msg_io"); }
     }
@@ -780,9 +937,9 @@ public sealed class MainForm : Form
             string backup = SaveLibrary.Delete(e.Path);
             if (_path != null && string.Equals(_path, e.Path, StringComparison.OrdinalIgnoreCase)) Reset();
             RefreshSaveList();
-            ThemedDialog.Show(this, Strings.Get("t_done"), string.Format(Strings.Get("sv_deleted"), backup), DialogKind.Info);
+            Done(string.Format(Strings.Get("sv_deleted"), backup));
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { ShowError("msg_io"); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { ShowSaveError(ex); }
     }
 
     /// <summary>Scrive i valori dell'editor in un NUOVO salvataggio (slot) del profilo, senza toccare quello aperto.</summary>
@@ -810,7 +967,7 @@ public sealed class MainForm : Form
             s.Apply(changes);
             string path = SaveLibrary.SaveAs(s, _store.Folder, profile, slot);
             RefreshSaveList(); FillSaveList(path);
-            ThemedDialog.Show(this, Strings.Get("t_done"), string.Format(Strings.Get("sv_created"), path, profile), DialogKind.Info);
+            Done(string.Format(Strings.Get("sv_created"), path, profile));
         }
         catch (Exception ex) when (ex is not OutOfMemoryException) { ShowSaveError(ex); }
     }
@@ -820,17 +977,22 @@ public sealed class MainForm : Form
     private void BuildProfiles(Panel p)
     {
         _prFolder = new TextBox { ReadOnly = true };
-        StyleBox(_prFolder, 12, 12, 374, White);
+        StyleBox(_prFolder, 12, 12, 272, White);
         p.Controls.Add(_prFolder);
-        var folderBtn = Theme.MakeButton("", White, Theme.BtnNorm, Theme.Border, Theme.BtnHov, Theme.BorderLt, 10);
-        folderBtn.SetBounds(394, 10, 106, 32);
+        var openBtn = Theme.MakeButton("", White, Theme.BtnNorm, Theme.Border, Theme.BtnHov, Theme.BorderLt, 9);
+        openBtn.SetBounds(290, 10, 104, 32);
+        openBtn.Click += (_, _) => OpenFolder();
+        _i18n.Add((openBtn, "pr_open", true));
+        p.Controls.Add(openBtn);
+        var folderBtn = Theme.MakeButton("", White, Theme.BtnNorm, Theme.Border, Theme.BtnHov, Theme.BorderLt, 9);
+        folderBtn.SetBounds(400, 10, 100, 32);
         folderBtn.Click += (_, _) => ChooseProfileFolder();
         _i18n.Add((folderBtn, "pr_folder_btn", true));
         p.Controls.Add(folderBtn);
 
         _prList = new ListBox
         {
-            Left = 12, Top = 50, Width = 488, Height = 146, BackColor = Theme.PanelBg, ForeColor = White, Font = Theme.Impact(10.5f),
+            Left = 12, Top = 50, Width = 488, Height = 108, BackColor = Theme.PanelBg, ForeColor = White, Font = Theme.Impact(10.5f),
             BorderStyle = BorderStyle.FixedSingle, DrawMode = DrawMode.OwnerDrawFixed, ItemHeight = 24,
         };
         _prList.DrawItem += (_, e) =>
@@ -843,18 +1005,20 @@ public sealed class MainForm : Form
         };
         p.Controls.Add(_prList);
 
-        Hint(p, "pr_hint", 12, 202, 488, 40);
-        ProfileButton(p, "pr_register", 12, 246, RegisterProfiles);
-        ProfileButton(p, "pr_refresh", 260, 246, RefreshProfiles);
-        ProfileButton(p, "pr_new", 12, 286, NewProfile);
-        ProfileButton(p, "pr_rename", 260, 286, RenameProfile);
-        Hint(p, "pr_warn", 12, 328, 488, 36);
+        Hint(p, "pr_hint", 12, 162, 488, 38);
+        ProfileButton(p, "pr_register", 12, 204, RegisterProfiles);
+        ProfileButton(p, "pr_refresh", 260, 204, RefreshProfiles);
+        ProfileButton(p, "pr_new", 12, 240, NewProfile);
+        ProfileButton(p, "pr_clone", 260, 240, CloneProfile);
+        ProfileButton(p, "pr_rename", 12, 276, RenameProfile);
+        ProfileButton(p, "pr_delete", 260, 276, DeleteProfile);
+        Hint(p, "pr_warn", 12, 316, 488, 44);
     }
 
     private void ProfileButton(Control parent, string key, int x, int y, Action onClick)
     {
         var b = Theme.MakeButton("", White, Theme.BtnNorm, Theme.Border, Theme.BtnHov, Theme.BorderLt, 11);
-        b.SetBounds(x, y, 240, 34);
+        b.SetBounds(x, y, 240, 32);
         b.Click += (_, _) => onClick();
         _i18n.Add((b, key, true));
         parent.Controls.Add(b);
@@ -933,6 +1097,8 @@ public sealed class MainForm : Form
     {
         string key = ex switch
         {
+            BackupFailedException => "bk_fail",
+            IOException { Message: "partial" } => "pr_err_partial",
             InvalidDataException { Message: "index" } => "pr_err_index",
             InvalidDataException => "pr_err_opt",
             ArgumentException => "pr_err_name",
@@ -962,12 +1128,12 @@ public sealed class MainForm : Form
             var added = _store.RegisterMissing();
             RefreshProfiles();
             string msg = added.Count == 0 ? Strings.Get("pr_nothing") : string.Format(Strings.Get("pr_registered"), string.Join(", ", added));
-            ThemedDialog.Show(this, Strings.Get("t_done"), msg, DialogKind.Info);
+            Done(msg);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException) { ShowProfileError(ex); }
     }
 
-    private void NewProfile()
+    private void CloneProfile()
     {
         if (!NeedProfile(out var pi) || pi == null || _store == null) return;
         string? name = ThemedDialog.Prompt(this, Strings.Get("pr_new_title"), string.Format(Strings.Get("pr_new_prompt"), pi.Name));
@@ -978,9 +1144,56 @@ public sealed class MainForm : Form
             var files = _store.Clone(pi.Name, name);
             _profiles = _store.Scan();
             FillProfileList(name);
-            ThemedDialog.Show(this, Strings.Get("t_done"), string.Format(Strings.Get("pr_created"), name, pi.Name, files.Count), DialogKind.Info);
+            Done(string.Format(Strings.Get("pr_created"), name, pi.Name, files.Count));
         }
         catch (Exception ex) when (ex is not OutOfMemoryException) { ShowProfileError(ex); }
+    }
+
+    /// <summary>Profilo nuovo e vuoto dal modello incorporato (nuovo.cfg, nuovo.opt, nuovo_autosave.ugd).</summary>
+    private void NewProfile()
+    {
+        if (_store == null) { ThemedDialog.Show(this, Strings.Get("t_warn"), Strings.Get("pr_none"), DialogKind.Warn); return; }
+        string? typed = ThemedDialog.Prompt(this, Strings.Get("pr_create_title"), string.Format(Strings.Get("pr_create_prompt"), ProfileStore.MaxNameLength));
+        if (string.IsNullOrWhiteSpace(typed)) return;
+        string name = typed.Trim();
+        try
+        {
+            var files = _store.CreateFromTemplate(name);
+            _profiles = _store.Scan();
+            FillProfileList(name);
+            RefreshSaveList();
+            Done(string.Format(Strings.Get("pr_blank_created"), name, files.Count));
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { ShowProfileError(ex); }
+    }
+
+    private void DeleteProfile()
+    {
+        if (!NeedProfile(out var pi) || pi == null || _store == null) return;
+        if (!ThemedDialog.Confirm(this, Strings.Get("t_confirm"), string.Format(Strings.Get("pr_confirm_delete"), pi.Name))) return;
+        try
+        {
+            _store.Delete(pi.Name);
+            _profiles = _store.Scan();
+            FillProfileList();
+            RefreshSaveList();
+            if (_path != null && !File.Exists(_path)) Reset();         // il salvataggio aperto apparteneva al profilo eliminato
+            Done(string.Format(Strings.Get("pr_deleted"), pi.Name));
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { ShowProfileError(ex); }
+    }
+
+    /// <summary>Apre in Esplora risorse la cartella dove il programma mette profili e salvataggi.</summary>
+    private void OpenFolder()
+    {
+        string? folder = _store?.Folder;
+        if (string.IsNullOrEmpty(folder) || !Directory.Exists(folder))
+        {
+            ThemedDialog.Show(this, Strings.Get("t_warn"), Strings.Get("pr_none"), DialogKind.Warn);
+            return;
+        }
+        try { Process.Start(new ProcessStartInfo { FileName = folder, UseShellExecute = true }); }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or IOException) { ShowError("pr_open_err"); }
     }
 
     private void RenameProfile()
@@ -994,7 +1207,7 @@ public sealed class MainForm : Form
             string backup = _store.Rename(pi.Name, name);
             _profiles = _store.Scan();
             FillProfileList(name);
-            ThemedDialog.Show(this, Strings.Get("t_done"), string.Format(Strings.Get("pr_renamed"), name, backup), DialogKind.Info);
+            Done(string.Format(Strings.Get("pr_renamed"), name, backup));
             if (_path != null && !File.Exists(_path))
             {
                 Reset();                                 // il file aperto e' stato rinominato insieme al profilo
@@ -1088,6 +1301,7 @@ public sealed class MainForm : Form
             Money = moneyText.Length > 0 ? money : null,
             Name = newName,
             Date = newDate,
+            CarPatch = CurrentCarPatch(),
             Stats = stats,
             UnlockUniqueCars = _uniqueCars.Checked,
             Events = _radAdvance.Checked ? Nfsu1EventMode.AdvanceTo
@@ -1131,6 +1345,7 @@ public sealed class MainForm : Form
             }
         }
 
+        if (!BackupBeforeWrite(_path, "modifica")) return;          // copia di sicurezza del profilo (.ugd, .cfg, .opt) prima di scrivere
         try
         {
             s.Apply(changes);
@@ -1148,7 +1363,7 @@ public sealed class MainForm : Form
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { ShowError("msg_rename_fail"); }
         }
 
-        ThemedDialog.Show(this, Strings.Get("t_done"), Strings.Get("msg_ok"), DialogKind.Info);
+        Done(Strings.Get("msg_ok"));
         LoadFile(finalPath);
     }
 

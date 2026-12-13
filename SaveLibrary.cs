@@ -11,11 +11,8 @@ public static class SaveLibrary
 {
     public const int MaxSlotLength = 15;
 
-    private static string DesktopBackups =>
-        System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "NFSU1_Backups");
-
-    /// <summary>Dove finiscono le copie di sicurezza prima di eliminare. Si puo' cambiare nei test.</summary>
-    public static string BackupRoot { get; set; } = DesktopBackups;
+    /// <summary>Dove finiscono le copie di sicurezza: e' quella di BackupService (Desktop\NFSU1_Backups).</summary>
+    public static string BackupRoot { get => BackupService.Root; set => BackupService.Root = value; }
 
     /// <summary>Nome di uno slot: da 1 a 15 lettere o numeri (niente '_', che separa il profilo dallo slot).</summary>
     public static bool IsValidSlotName(string s) =>
@@ -51,6 +48,7 @@ public static class SaveLibrary
         string file = FileNameFor(profile, slot);
         if (Directory.GetFiles(folder).Any(p => string.Equals(System.IO.Path.GetFileName(p), file, StringComparison.OrdinalIgnoreCase)))
             throw new IOException("exists");
+        BackupService.Make("salvataggio", profile, new ProfileStore(folder).FilesOf(profile));      // tutti i file del profilo, prima di scrivere
         save.SetName(slot);
         save.RecalculateHash();
         string path = System.IO.Path.Combine(folder, file);
@@ -70,14 +68,18 @@ public static class SaveLibrary
     public static string SaveAs(Nfsu1Save modified, string folder, string profile, string slot) =>
         Write(modified, folder, profile, slot);
 
-    /// <summary>Elimina un salvataggio dopo averlo copiato in BackupRoot. Ritorna la cartella della copia.</summary>
+    /// <summary>Elimina un salvataggio dopo aver copiato in BackupRoot tutti i file del suo profilo (.ugd, .cfg, .opt). Ritorna la cartella della copia.</summary>
     public static string Delete(string path)
     {
-        string backup = System.IO.Path.Combine(BackupRoot, $"eliminato_{DateTime.Now:yyyyMMdd_HHmmss}");
-        Directory.CreateDirectory(backup);
-        File.Copy(path, System.IO.Path.Combine(backup, System.IO.Path.GetFileName(path)), overwrite: true);
+        string folder = System.IO.Path.GetDirectoryName(path) ?? ".";
+        string file = System.IO.Path.GetFileName(path);
+        var optNames = Directory.GetFiles(folder, "*.opt").Select(p => System.IO.Path.GetFileNameWithoutExtension(p)).ToList();
+        string? owner = ProfileStore.SaveOwner(file, optNames);
+        string? backup = owner != null
+            ? BackupService.Make("elimina", owner, new ProfileStore(folder).FilesOf(owner).Append(path))
+            : BackupService.Make("elimina", file, new[] { path });
         File.Delete(path);
-        return backup;
+        return backup ?? "";
     }
 
     public static void Export(string path, string destination) => File.Copy(path, destination, overwrite: true);

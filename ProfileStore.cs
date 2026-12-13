@@ -18,13 +18,12 @@ public sealed class ProfileStore
 {
     public const uint Version = 0x13;
     public const string IndexFile = "Profiles.usr";
-    public const int MaxNameLength = 15;
+    public const int MaxNameLength = 13;       // nel .opt del gioco il nome ha 14 byte, zero finale compreso
     private const int Slot = 32, OptNameOffset = 8;
 
     public string Folder { get; }
-    /// <summary>Dove finiscono le copie di sicurezza prima di rinominare (Desktop\NFSU1_Backups).</summary>
-    public string BackupRoot { get; set; } =
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "NFSU1_Backups");
+    /// <summary>Dove finiscono le copie di sicurezza (Desktop\NFSU1_Backups): e' quella di BackupService.</summary>
+    public string BackupRoot { get => BackupService.Root; set => BackupService.Root = value; }
 
     public ProfileStore(string folder) => Folder = folder;
     public string IndexPath => Path.Combine(Folder, IndexFile);
@@ -186,7 +185,11 @@ public sealed class ProfileStore
     public List<string> RegisterMissing()
     {
         var missing = Scan().Where(p => p.HasOpt && p.Problem == null && !p.InIndex).Select(p => p.Name).ToList();
-        if (missing.Count > 0) AddToIndex(missing);
+        if (missing.Count > 0)
+        {
+            BackupAll("registra");
+            AddToIndex(missing);
+        }
         return missing;
     }
 
@@ -220,6 +223,7 @@ public sealed class ProfileStore
         string optPath = OptPath(source) ?? throw new FileNotFoundException("opt");
         var newOpt = WithOptName(File.ReadAllBytes(optPath), newName);       // puo' rifiutare (nome troppo lungo per quel .opt)
         if (ReadIndex(out _) == IndexState.Invalid) throw new InvalidDataException("index");
+        BackupAll("clona_" + source);
 
         var created = new List<string>();
         try
@@ -253,12 +257,8 @@ public sealed class ProfileStore
         var newOpt = WithOptName(File.ReadAllBytes(optPath), newName);
         if (ReadIndex(out _) == IndexState.Invalid) throw new InvalidDataException("index");
 
-        // copia di sicurezza di tutto cio' che si tocca
-        string backup = Path.Combine(BackupRoot, $"{DateTime.Now:yyyyMMdd_HHmmss}_{oldName}");
-        Directory.CreateDirectory(backup);
         var oldFiles = FilesOf(oldName);
-        foreach (var f in oldFiles) File.Copy(f, Path.Combine(backup, Path.GetFileName(f)), overwrite: true);
-        if (File.Exists(IndexPath)) File.Copy(IndexPath, Path.Combine(backup, IndexFile), overwrite: true);
+        string backup = BackupAll("rinomina_" + oldName) ?? "";       // tutti i profili (.opt, .cfg, .ugd) e Profiles.usr
 
         var created = new List<string>();
         try
@@ -274,7 +274,7 @@ public sealed class ProfileStore
         catch
         {
             foreach (var c in created) { try { File.Delete(c); } catch { /* vedi sopra */ } }
-            if (File.Exists(Path.Combine(backup, IndexFile))) File.Copy(Path.Combine(backup, IndexFile), IndexPath, overwrite: true);
+            if (backup.Length > 0 && File.Exists(Path.Combine(backup, IndexFile))) File.Copy(Path.Combine(backup, IndexFile), IndexPath, overwrite: true);
             throw;
         }
         foreach (var f in oldFiles)
@@ -293,5 +293,84 @@ public sealed class ProfileStore
         var d = File.ReadAllBytes(IndexPath);
         for (int k = 0; k < Slot; k++) d[4 + at * Slot + k] = k < newName.Length ? (byte)newName[k] : (byte)0;
         File.WriteAllBytes(IndexPath, d);
+    }
+
+    // ───── copie di sicurezza ─────
+
+    /// <summary>Copia in BackupRoot tutti i file dei profili della cartella (.opt, .cfg, .ugd) e Profiles.usr. Null se non c'e' nulla.</summary>
+    public string? BackupAll(string reason) =>
+        BackupService.Make(reason, "", FileNames()
+            .Where(f => Is(f, ".opt") || Is(f, ".cfg") || Is(f, ".ugd") || f.Equals(IndexFile, StringComparison.OrdinalIgnoreCase))
+            .Select(f => Path.Combine(Folder, f)));
+
+    /// <summary>Copia in BackupRoot i file di un solo profilo (.opt, .cfg, .ugd). Null se non c'e' nulla.</summary>
+    public string? BackupProfile(string reason, string name) => BackupService.Make(reason, name, FilesOf(name));
+
+    // ───── nuovo profilo dal modello, elimina ─────
+
+    /// <summary>Crea un profilo vuoto dal modello incorporato (nuovo.cfg, nuovo.opt, nuovo_autosave.ugd) e lo mette nell'elenco del gioco.</summary>
+    public List<string> CreateFromTemplate(string newName)
+    {
+        if (!IsValidNewName(newName)) throw new ArgumentException("name", nameof(newName));
+        if (NameTaken(newName)) throw new IOException("exists");
+        if (ReadIndex(out _) == IndexState.Invalid) throw new InvalidDataException("index");
+        var opt = WithOptName(NewProfileTemplate.Opt(), newName);
+        var files = new (string Name, byte[] Data)[]
+        {
+            (newName + ".opt", opt), (newName + ".cfg", NewProfileTemplate.Cfg()), (newName + "_autosave.ugd", NewProfileTemplate.Ugd()),
+        };
+        Directory.CreateDirectory(Folder);
+        BackupAll("nuovo_" + newName);
+
+        var created = new List<string>();
+        try
+        {
+            foreach (var (name, data) in files)
+            {
+                string target = Path.Combine(Folder, name);
+                WriteNew(target, data);
+                created.Add(target);
+            }
+            AddToIndex(new[] { newName });
+        }
+        catch
+        {
+            foreach (var c in created) { try { File.Delete(c); } catch { /* vedi Clone */ } }
+            throw;
+        }
+        return created;
+    }
+
+    /// <summary>Elimina un profilo (.opt, .cfg e tutti i suoi salvataggi) e lo toglie da Profiles.usr, dopo aver fatto la copia di sicurezza.</summary>
+    public string Delete(string name)
+    {
+        var state = ReadIndex(out var names);
+        if (state == IndexState.Invalid) throw new InvalidDataException("index");
+        var files = FilesOf(name);
+        bool inIndex = names.Any(n => n.Equals(name, StringComparison.OrdinalIgnoreCase));
+        if (files.Count == 0 && !inIndex) throw new FileNotFoundException("opt");
+        string backup = BackupAll("elimina_" + name) ?? "";
+        if (inIndex) RemoveFromIndex(name);
+        var failed = 0;
+        foreach (var f in files)
+        {
+            try { File.Delete(f); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { failed++; }
+        }
+        if (failed > 0) throw new IOException("partial");
+        return backup;
+    }
+
+    private void RemoveFromIndex(string name)
+    {
+        var state = ReadIndex(out var names);
+        int at = names.FindIndex(n => n.Equals(name, StringComparison.OrdinalIgnoreCase));
+        if (state != IndexState.Valid || at < 0) return;
+        BackupIndex();
+        var d = File.ReadAllBytes(IndexPath);
+        var result = new byte[d.Length - Slot];
+        Buffer.BlockCopy(d, 0, result, 0, 4 + at * Slot);
+        Buffer.BlockCopy(d, 4 + (at + 1) * Slot, result, 4 + at * Slot, d.Length - 4 - (at + 1) * Slot);
+        BinaryPrimitives.WriteUInt32LittleEndian(result.AsSpan(0, 4), (uint)(names.Count - 1));
+        File.WriteAllBytes(IndexPath, result);
     }
 }

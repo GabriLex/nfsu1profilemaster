@@ -32,6 +32,7 @@ public sealed class Nfsu1Save
     public const int EventEntries = 0x71;        // indici 0..0x70 contati dall'editor originale
     public const int UpgradeLevelBase = 0x65E3;  // + 4 * categoria (1..9): livello 0..3
     public const int UpgradeUniqueBase = 0x660F; // + 4 * categoria (1..9): 0/1
+    public const int CarIndexOffset = 0x6390;    // indice dell'auto: 0 = Focus ... 20 = Skyline (vedi CarPatches)
     public const int UniqueCarsStart = 0xF60F;   // 128 byte a 1 = "sblocca tutte le auto unique"
     public const int UniqueCarsEnd = 0xF68F;
 
@@ -143,6 +144,17 @@ public sealed class Nfsu1Save
     public bool GetUpgradeUnique(Nfsu1Upgrade u) => Data[UpgradeUniqueBase + 4 * (int)u] != 0;
     public void SetUpgradeUnique(Nfsu1Upgrade u, bool on) => Data[UpgradeUniqueBase + 4 * (int)u] = on ? (byte)1 : (byte)0;
 
+    // ───── auto (patch a blocchi) ─────
+
+    public int CarIndex => Data[CarIndexOffset];
+
+    /// <summary>Scrive i blocchi di una patch auto. Rifiuta tutto se un blocco tocca intestazione o hash, o si sovrappone.</summary>
+    public void ApplyBlocks(IReadOnlyList<PatchBlock> blocks)
+    {
+        CarPatches.Validate(blocks);
+        foreach (var b in blocks) Buffer.BlockCopy(b.Data, 0, Data, b.Offset, b.Data.Length);
+    }
+
     // ───── auto unique ─────
 
     public void UnlockAllUniqueCars()
@@ -238,6 +250,7 @@ public sealed class Nfsu1Save
     /// <summary>Soldi, statistiche, auto unique, eventi, upgrade. Tutto viene validato prima di scrivere.</summary>
     public void Apply(Nfsu1Changes c)
     {
+        if (c.CarPatch != null) CarPatches.Validate(c.CarPatch);
         if (c.Money is < 0) throw new ArgumentOutOfRangeException(nameof(c), "Soldi: atteso 0..2147483647.");
         if (c.Name != null && (c.Name.Length == 0 || c.Name.Length > NameMaxLength || !IsPrintableAscii(c.Name)))
             throw new ArgumentException($"Nome profilo: da 1 a {NameMaxLength} caratteri ASCII.", nameof(c));
@@ -256,6 +269,7 @@ public sealed class Nfsu1Save
         if (c.Events == Nfsu1EventMode.Manual && (c.ManualTable == null || c.ManualTable.Length != EventTableLength))
             throw new ArgumentException("Tabella eventi manuale mancante o di lunghezza errata.", nameof(c));
 
+        if (c.CarPatch != null) ApplyBlocks(c.CarPatch);          // prima di tutto il resto: i valori scelti nell'editor restano gli ultimi
         if (c.Name != null) SetName(c.Name);
         if (c.Date != null) SetDate(c.Date);
         if (c.Money is { } m) Money = m;
@@ -295,6 +309,8 @@ public sealed class Nfsu1Changes
     public string? Name { get; set; }
     /// <summary>Nuova data come testo (null = invariata).</summary>
     public string? Date { get; set; }
+    /// <summary>Patch auto da applicare (null = nessuna).</summary>
+    public IReadOnlyList<PatchBlock>? CarPatch { get; set; }
     /// <summary>17 valori, nell'ordine dell'enum Nfsu1Stat.</summary>
     public int[]? Stats { get; set; }
     public bool UnlockUniqueCars { get; set; }
