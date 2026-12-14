@@ -22,6 +22,7 @@ A lightweight, user-friendly C sharp utility designed to edit savegames in **Nee
 * **Savegame name editing and profile name editing**
 * **Delete,clone,load in savegame directory**
 * **CAR INJECTION AND EXTRACTION**
+* **STORY CARS & CUSTOMISATION**
 
 Thanks MIFT0 for the patches
 
