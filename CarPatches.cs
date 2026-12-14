@@ -13,11 +13,13 @@ public sealed record CarPatchInfo(string Id, string Name, int CarIndex, IReadOnl
 
 public static class CarPatches
 {
-    /// <summary>Offset e lunghezze dei 10 blocchi che identificano l'auto, nell'ordine dei file di patch originali.</summary>
+    /// <summary>Offset e lunghezze dei blocchi standard e aggiuntivi usati per identificare e personalizzare l'auto.</summary>
     public static readonly (int Offset, int Length)[] Standard =
     {
-        (0x7680, 16), (0x7690, 16), (0x6300, 16), (0x6310, 16), (0x6630, 16), (0x6640, 16),
-        (0x65E0, 16), (0x6400, 128), (0x6380, 48), (0x6200, 16),
+        (0x7680, 16), (0x7690, 16), (0x6300, 16), (0x6310, 16),
+        (0x6330, 16), (0x63B0, 16), (0x6630, 16), (0x6640, 16),
+        (0x65D0, 10), (0x65E0, 16), (0x6400, 128), (0x6380, 48),
+        (0x6200, 16), (0x6480, 16), (0x6490, 32),
     };
 
     public const int MaxBlocks = 64, MaxBytes = 4096;
@@ -27,16 +29,20 @@ public static class CarPatches
     private static List<CarPatchInfo> BuildLibrary()
     {
         var list = new List<CarPatchInfo>();
-        foreach (var (id, name, blocks) in CarPatchData.Cars)
+        foreach (var (id, name, blocks) in CarPatchData.Cars.Concat(StoryCarPatchData.Cars))
         {
-            var bl = blocks.Select(b => new PatchBlock(b.Offset, Convert.FromHexString(b.Hex))).ToList();
+            var bl = blocks.Select(b => new PatchBlock(b.Offset, ParseHex(b.Hex))).ToList();
             var head = bl.First(b => b.Offset == 0x6380);
             list.Add(new CarPatchInfo(id, name, head.Data[Nfsu1Save.CarIndexOffset - 0x6380], bl));
         }
-        return list.OrderBy(c => c.CarIndex).ToList();
+        return list.OrderBy(c => c.CarIndex).ThenBy(c => c.Name, StringComparer.CurrentCultureIgnoreCase).ToList();
     }
 
-    public static CarPatchInfo? ByIndex(int carIndex) => Library.FirstOrDefault(c => c.CarIndex == carIndex);
+    // Per mostrare il modello base nella scheda principale, preferisci la voce standard
+    // quando piu' patch (standard e storia) condividono lo stesso indice.
+    public static CarPatchInfo? ByIndex(int carIndex) =>
+        Library.FirstOrDefault(c => c.CarIndex == carIndex && CarPatchData.Cars.Any(x => x.Id == c.Id))
+        ?? Library.FirstOrDefault(c => c.CarIndex == carIndex);
     public static CarPatchInfo? ById(string id) => Library.FirstOrDefault(c => c.Id.Equals(id, StringComparison.OrdinalIgnoreCase));
 
     // ───── lettura ─────
