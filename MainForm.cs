@@ -266,6 +266,39 @@ public sealed class MainForm : Form
         };
         _i18n.Add((hint, "hint_game", false));
         p.Controls.Add(hint);
+
+        var mag = Theme.MakeButton("", White, Theme.SelDark, Theme.SelRing, Theme.SelDarker, Theme.SelGreen, 12);
+        mag.SetBounds(12, 298, 488, 34);
+        mag.Click += (_, _) => UnlockMagazines();
+        _i18n.Add((mag, "btn_mag", true));
+        p.Controls.Add(mag);
+    }
+
+    /// <summary>Copertine magazine: scrive subito sul file (dopo il backup), senza passare da SCRIVI SUL FILE.</summary>
+    private void UnlockMagazines()
+    {
+        if (_path == null)
+        {
+            ThemedDialog.Show(this, Strings.Get("t_warn"), Strings.Get("msg_select"), DialogKind.Warn);
+            return;
+        }
+        try
+        {
+            var s = Nfsu1Save.Load(_path);
+            using var dlg = new MagazineDialog(s);
+            if (dlg.ShowDialog(this) != DialogResult.OK) return;
+            var covers = dlg.SelectedCovers;
+            var car = dlg.SelectedCar;
+            bool replace = dlg.ReplacePhoto;
+            s = Nfsu1Save.Load(_path);              // si rilegge: il gioco potrebbe averlo cambiato
+            if (!BackupBeforeWrite(_path, "magazine")) return;
+            MagazineService.Unlock(s, covers, car, replace);
+            s.Save(_path, backup: true);
+            Done(string.Format(Strings.Get("mag_done"), covers.Length));
+            LoadFile(_path);
+        }
+        catch (InvalidDataException) { ShowError("msg_invalid"); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { ShowError("msg_io"); }
     }
 
     private void BuildCar(Panel p)
