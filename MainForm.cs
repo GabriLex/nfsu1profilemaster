@@ -272,6 +272,35 @@ public sealed class MainForm : Form
         mag.Click += (_, _) => UnlockMagazines();
         _i18n.Add((mag, "btn_mag", true));
         p.Controls.Add(mag);
+
+        var all = Theme.MakeButton("", White, Theme.SelDark, Theme.SelRing, Theme.SelDarker, Theme.SelGreen, 12);
+        all.SetBounds(12, 338, 488, 34);
+        all.Click += (_, _) => UnlockEverything();
+        _i18n.Add((all, "btn_unlock_all", true));
+        p.Controls.Add(all);
+    }
+
+    /// <summary>Pezzi, vernici, adesivi e bodykit: scrive subito sul file, dopo il backup.</summary>
+    private void UnlockEverything()
+    {
+        if (_path == null)
+        {
+            ThemedDialog.Show(this, Strings.Get("t_warn"), Strings.Get("msg_select"), DialogKind.Warn);
+            return;
+        }
+        try
+        {
+            var s = Nfsu1Save.Load(_path);
+            if (!BackupBeforeWrite(_path, "sblocco")) return;
+            bool advance = MessageBox.Show(this, Strings.Get("unlock_ask"), "NFSU1", MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+            UnlockAll.Apply(s, UnlockAll.Reference(), advance);
+            s.Save(_path, backup: true);
+            Done(Strings.Get("unlock_all_done"));
+            LoadFile(_path);
+        }
+        catch (InvalidDataException) { ShowError("msg_invalid"); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { ShowError("msg_io"); }
     }
 
     /// <summary>Copertine magazine: scrive subito sul file (dopo il backup), senza passare da SCRIVI SUL FILE.</summary>

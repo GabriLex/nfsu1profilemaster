@@ -39,10 +39,5 @@ Profile manager
 dotnet publish -c Release -r win-x64 --self-contained false -o publish
 
 
-FOR PS2 SAVEGAMES
-
-https://github.com/GabriLex/nfsu1profilemasterPS2
-
-
 ## License
 GPL 3 
